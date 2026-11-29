@@ -59,6 +59,7 @@
 #include "event_handler.h"
 #include "common_config.h"
 #include "allon_jpeg_encode.h"
+#include "console_io.h"
 
 #define SPI_SEN_PIC_CLK				(10000000)
 
@@ -228,7 +229,7 @@ static void app_dplib_cb(SENSORDPLIB_STATUS_E event)
     	g_cur_frame++;
         // already capture user wanted frame number
     	g_frame_ready = 1;
-		dbg_printf(DBG_LESS_INFO, "XDMA_FRAME_READY : %d \n", g_cur_frame);
+		//dbg_printf(DBG_LESS_INFO, "XDMA_FRAME_READY : %d \n", g_cur_frame);
 		break;
 	case SENSORDPLIB_STATUS_XDMA_WDMA1_FINISH:
 	case SENSORDPLIB_STATUS_XDMA_WDMA2_FINISH:
@@ -351,30 +352,112 @@ void app_setup_dplib_4_yuv_then_jpg() {
 	}
 }
 
-/*******************************************************************************
- * Code
- ******************************************************************************/
-/*!
- * @brief Main function
- */
-int app_main(void) {
+// /*******************************************************************************
+//  * Code
+//  ******************************************************************************/
+// /*!
+//  * @brief Main function
+//  */
+// int app_main(void) {
 
-#if SEND_IMAGE_SPI
-	hx_drv_scu_set_PB2_pinmux(SCU_PB2_PINMUX_SPI_M_DO_1, 1);
-	hx_drv_scu_set_PB3_pinmux(SCU_PB3_PINMUX_SPI_M_DI_1, 1);
-	hx_drv_scu_set_PB4_pinmux(SCU_PB4_PINMUX_SPI_M_SCLK_1, 1);
-	hx_drv_scu_set_PB11_pinmux(SCU_PB11_PINMUX_SPI_M_CS, 1);
-	if (hx_drv_spi_mst_open_speed(SPI_SEN_PIC_CLK) != 0)
+// #if SEND_IMAGE_SPI
+// 	hx_drv_scu_set_PB2_pinmux(SCU_PB2_PINMUX_SPI_M_DO_1, 1);
+// 	hx_drv_scu_set_PB3_pinmux(SCU_PB3_PINMUX_SPI_M_DI_1, 1);
+// 	hx_drv_scu_set_PB4_pinmux(SCU_PB4_PINMUX_SPI_M_SCLK_1, 1);
+// 	hx_drv_scu_set_PB11_pinmux(SCU_PB11_PINMUX_SPI_M_CS, 1);
+// 	if (hx_drv_spi_mst_open_speed(SPI_SEN_PIC_CLK) != 0)
+// 	{
+// 		dbg_printf(DBG_MORE_INFO, "DEBUG SPI master init fail\r\n");
+// 		sensordplib_retrigger_capture();
+// 		return ;
+// 	}
+// #else
+// 	fatfs_init();
+// #endif
+
+// 	app_setup_dplib_4_yuv_then_jpg();
+
+// 	return 0;
+
+	//------
+void app_stream_jpeg_uart() {
+	uint32_t jpeg_enc_filesize;
+	uint32_t jpeg_enc_addr;
+
+	if (cisdp_sensor_init() < 0)
 	{
-		dbg_printf(DBG_MORE_INFO, "DEBUG SPI master init fail\r\n");
-		sensordplib_retrigger_capture();
-		return ;
+		xprintf("\r\nCIS nonAOS Init fail - cisdp_sensor_init\r\n");
+		APP_BLOCK_FUNC();
 	}
-#else
-	fatfs_init();
-#endif
 
-	app_setup_dplib_4_yuv_then_jpg();
+	dp_var_init();
 
+	if (cisdp_dp_init(true, CISDP_INIT_TYPE_INP_CROP_1280x960_RAW, SENSORDPLIB_PATH_INP_WDMA2, app_dplib_cb, 4) < 0)
+	{
+		dbg_printf(DBG_MORE_INFO, "\r\nDATAPATH nonAOS Init fail- cisdp_dp_init\r\n");
+		APP_BLOCK_FUNC();
+	}
+
+	cisdp_sensor_start();
+
+	while (1)
+	{
+		if (g_frame_ready == 1) {
+			g_frame_ready = 0;
+
+			uint32_t w = cisdp_get_raw_width();   // 1280
+			uint32_t h = cisdp_get_raw_height();  // 960
+			uint32_t half_w = w / 2;              // 640
+			uint32_t half_h = h / 2;              // 480
+
+			// Center-crop 640x480 from 1280x960 RAW -> YUV -> JPEG
+			copy_mem_to_mem(cisdp_get_raw_addr(), cisdp_get_quater_raw_addr(), w, h, half_w / 2, half_h / 2, half_w, half_h);
+
+			app_mem_to_hw5x5(cisdp_get_quater_raw_addr(), cisdp_get_yuv_addr(), half_w, half_h);
+			while (cisdp_get_hw5x5_flag() == 0);
+
+			app_mem_to_jpg(cisdp_get_yuv_addr(), app_get_jpeg_addr(), half_w, half_h);
+			while (cisdp_get_jpg_flag() == 0);
+
+			app_dump_single_jpeginfo(&jpeg_enc_filesize, &jpeg_enc_addr);
+			hx_drv_jpeg_get_EncOutRealMEMSize(&jpeg_enc_filesize);
+
+			// Invalidate D-Cache so CPU reads fresh JPEG bytes from SRAM
+			hx_InvalidateDCache_by_Addr((volatile void *)jpeg_enc_addr, jpeg_enc_filesize);
+
+			// Send 8-byte header [0xAA, 0x55, 0xAA, 0x55, uint32_t jpeg_size] + JPEG payload over UART0
+			if (jpeg_enc_filesize > 0 && jpeg_enc_filesize < 200000) {
+				uint8_t hdr[] = {
+					0xAA, 0x55, 0xAA, 0x55,
+					(uint8_t)(jpeg_enc_filesize & 0xFF),
+					(uint8_t)((jpeg_enc_filesize >> 8) & 0xFF),
+					(uint8_t)((jpeg_enc_filesize >> 16) & 0xFF),
+					(uint8_t)((jpeg_enc_filesize >> 24) & 0xFF)
+				};
+				for (int i = 0; i < 8; i++) {
+					console_putchar(hdr[i]);
+				}
+				uint8_t *jptr = (uint8_t *)jpeg_enc_addr;
+				for (uint32_t i = 0; i < jpeg_enc_filesize; i++) {
+					console_putchar(jptr[i]);
+				}
+			}
+
+			if (cisdp_dp_init(false, CISDP_INIT_TYPE_INP_CROP_1280x960_RAW, SENSORDPLIB_PATH_INP_WDMA2, app_dplib_cb, 4) < 0)
+			{
+				dbg_printf(DBG_MORE_INFO, "\r\nDATAPATH nonAOS Init fail- cisdp_dp_init\r\n");
+				APP_BLOCK_FUNC();
+			}
+
+			sensordplib_retrigger_capture();
+		}
+	}
+}
+
+int app_main(void) {
+	app_stream_jpeg_uart();
 	return 0;
 }
+
+	//------
+

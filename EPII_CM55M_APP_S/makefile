@@ -156,7 +156,8 @@ CUSTOMER ?= seeed
 # torch_mb_cls
 ##
 #APP_TYPE = allon_sensor_tflm
-APP_TYPE = tflm_mb_cls
+#APP_TYPE = tflm_mb_cls
+APP_TYPE = allon_jpeg_encode
 
 
 ### Options above must be added before include options.mk ###

@@ -37,6 +37,8 @@
 #include <send_result.h>
 #include <forward_list>
 #include "hx_drv_gpio.h"
+#include "console_io.h"
+
 
 #define INPUT_IMAGE_CHANNELS 3
 
@@ -219,20 +221,6 @@ int cv_mb_cls_run(struct_yolov8_ob_algoResult *algoresult_yolov8n_ob) {
 		//                     img_w, img_h, ch,
     //                     	MB_CLS_INPUT_TENSOR_WIDTH, MB_CLS_INPUT_TENSOR_HEIGHT, w_scale,h_scale);
 
-
-			static bool printed_once = false;
-	if (!printed_once) {
-		uint8_t *p = (uint8_t*)raw_addr;
-		uint32_t plane_sz = img_w * img_h;
-		xprintf("RAW: w=%d h=%d ch=%d p0=[%d,%d,%d,%d] plane1=[%d,%d] plane2=[%d,%d]\n",
-		        img_w, img_h, ch,
-		        p, p, p, p,
-		        p[plane_sz], p[plane_sz + 1],
-		        p[2 * plane_sz], p[2 * plane_sz + 1]);
-		printed_once = true;
-	}
-
-
 		// Center-crop 240x240 from 320x240 planar RGB ("Fit shortest axis") and resize to 192x192 int8
 		uint32_t crop_size = (img_w < img_h) ? img_w : img_h; // 240 for 320x240
 		uint32_t crop_x = (img_w - crop_size) / 2;            // 40 px left offset
@@ -341,14 +329,44 @@ int cv_mb_cls_run(struct_yolov8_ob_algoResult *algoresult_yolov8n_ob) {
 		{
 			hx_drv_gpio_set_out_value(GPIO20, GPIO_OUT_HIGH);     // Onboard USER_LED ON
 			hx_drv_gpio_set_out_value(AON_GPIO0, GPIO_OUT_HIGH);  // XIAO Pin D0 = 3.3V
-			xprintf("MATCH: %s (%d%%) [GPIO HIGH]\n", ei_labels[top_class].c_str(), (int)(top_conf * 100));
+			//xprintf("MATCH: %s (%d%%) [GPIO HIGH]\n", ei_labels[top_class].c_str(), (int)(top_conf * 100));
 		}
 		else
 		{
 			hx_drv_gpio_set_out_value(GPIO20, GPIO_OUT_LOW);      // Onboard USER_LED OFF
 			hx_drv_gpio_set_out_value(AON_GPIO0, GPIO_OUT_LOW);   // XIAO Pin D0 = 0V
-			xprintf("Top: %s (%d%%)\n", ei_labels[top_class].c_str(), (int)(top_conf * 100));
+			//xprintf("Top: %s (%d%%)\n", ei_labels[top_class].c_str(), (int)(top_conf * 100));
 		}
+
+		uint32_t jpeg_addr = app_get_jpeg_addr();
+		uint32_t jpeg_sz   = app_get_jpeg_sz();
+
+		if (jpeg_sz > 0 && jpeg_sz < 100000)
+		{
+			hx_InvalidateDCache_by_Addr((volatile void *)jpeg_addr, jpeg_sz);
+
+			uint8_t hdr[] = {
+				0xAA, 0x55, 0xAA, 0x55,
+				(uint8_t)(jpeg_sz & 0xFF),
+				(uint8_t)((jpeg_sz >> 8) & 0xFF),
+				(uint8_t)((jpeg_sz >> 16) & 0xFF),
+				(uint8_t)((jpeg_sz >> 24) & 0xFF),
+				(uint8_t)top_class,
+				(uint8_t)(top_conf * 100.0f)
+			};
+
+			for (int i = 0; i < 10; ++i)
+			{
+				console_putchar(hdr[i]);
+			}
+
+			uint8_t *jptr = (uint8_t *)jpeg_addr;
+			for (uint32_t i = 0; i < jpeg_sz; ++i)
+			{
+				console_putchar(jptr[i]);
+			}
+		}
+
 
   }
 
